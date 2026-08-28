@@ -8,7 +8,7 @@
 #import <mach/mach_time.h>
 
 // ── Config ────────────────────────────────────────────────────────────────────
-#define DEFAULT_ROWS   30
+#define DEFAULT_ROWS   40
 #define STEP_PX        4.0
 #define MIN_CELL_PX    10.0
 #define MAX_CELL_PX    160.0
@@ -30,8 +30,22 @@ typedef enum {
 } MouseAction;
 
 // ── Overlay mode ──────────────────────────────────────────────────────────────
-typedef enum { MODE_GRID, MODE_LINKS } OverlayMode;
+typedef enum { MODE_GRID, MODE_LINKS, MODE_SCROLL } OverlayMode;
 static OverlayMode gMode = MODE_GRID;
+
+typedef enum {
+    SCROLL_DIRECTION_NEGATIVE = -1,
+    SCROLL_DIRECTION_NONE,
+    SCROLL_DIRECTION_POSITIVE,
+} ScrollDirection;
+
+static const int32_t kScrollFrameDeltas[] = {3, 7, 12, 16, 12, 7, 3};
+static const size_t kScrollFrameCount =
+    sizeof(kScrollFrameDeltas) / sizeof(kScrollFrameDeltas[0]);
+static const NSTimeInterval kScrollFrameInterval = 1.0 / 120.0;
+static const NSTimeInterval kScrollEndDelay = 0.04;
+static const int64_t kContinuousScrollEvent = 1;
+static const uint32_t kScrollWheelCount = 2;
 
 // A discovered clickable element in link-hint mode.
 typedef struct {
@@ -59,6 +73,8 @@ static double    gPrimaryHeight = 0;     // screens[0] height, for Cocoa↔CG fl
 
 static BOOL      gDragging  = NO;
 static CGPoint   gDragStart = {0};
+static BOOL      gScrollGestureActive = NO;
+static uint64_t  gScrollGestureToken  = 0;
 
 typedef enum { PHASE_COL, PHASE_ROW } InputPhase;
 static InputPhase phase     = PHASE_COL;
@@ -371,6 +387,56 @@ static void postMouseEvent(CGEventType cgType, CGPoint pt, CGMouseButton btn) {
     postMouseEventClick(cgType, pt, btn, 1);
 }
 
+static void postScrollEvent(int32_t deltaX, int32_t deltaY, CGScrollPhase phase) {
+    CGEventRef e = CGEventCreateScrollWheelEvent(gEventSource(),
+                                                 kCGScrollEventUnitPixel,
+                                                 kScrollWheelCount,
+                                                 deltaY, deltaX);
+    if (!e) return;
+
+    CGEventSetTimestamp(e, mach_absolute_time());
+    CGEventSetIntegerValueField(e, kCGScrollWheelEventIsContinuous,
+                                kContinuousScrollEvent);
+    CGEventSetIntegerValueField(e, kCGScrollWheelEventScrollPhase, phase);
+    CGEventRef current = CGEventCreate(NULL);
+    if (current) {
+        CGEventSetLocation(e, CGEventGetLocation(current));
+        CFRelease(current);
+    }
+    CGEventPost(kCGHIDEventTap, e);
+    CFRelease(e);
+    NSLog(@"[grid_mouse] posted scroll dx=%d dy=%d", deltaX, deltaY);
+}
+
+static void performSmoothScroll(ScrollDirection directionX,
+                                ScrollDirection directionY) {
+    uint64_t gestureToken = ++gScrollGestureToken;
+
+    for (size_t i = 0; i < kScrollFrameCount; i++) {
+        int32_t delta = kScrollFrameDeltas[i];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                     (int64_t)(i * kScrollFrameInterval * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            if (!overlayWindow) return;
+            CGScrollPhase phase = gScrollGestureActive
+                ? kCGScrollPhaseChanged
+                : kCGScrollPhaseBegan;
+            gScrollGestureActive = YES;
+            postScrollEvent(directionX * delta, directionY * delta, phase);
+        });
+    }
+
+    NSTimeInterval endTime = kScrollFrameCount * kScrollFrameInterval
+                           + kScrollEndDelay;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                 (int64_t)(endTime * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        if (!overlayWindow || gestureToken != gScrollGestureToken) return;
+        postScrollEvent(0, 0, kCGScrollPhaseEnded);
+        gScrollGestureActive = NO;
+    });
+}
+
 // ── Action dispatch ───────────────────────────────────────────────────────────
 // Hide the overlay and post the requested click at pt, then quit. Shared by
 // grid mode and link-hint mode.
@@ -451,6 +517,21 @@ static void commitWithAction(MouseAction action) {
 @implementation GridView
 
 - (BOOL)acceptsFirstResponder { return YES; }
+
+- (void)drawScroll:(NSRect)bounds {
+    (void)bounds;
+    NSString *hud = @"SCROLL  j↓  k↑  h←  l→  esc=quit";
+    NSDictionary *attrs = @{
+        NSFontAttributeName:            [NSFont monospacedSystemFontOfSize:14
+                                                                   weight:NSFontWeightMedium],
+        NSForegroundColorAttributeName: [NSColor colorWithCalibratedWhite:1.0 alpha:0.85],
+    };
+    NSSize size = [hud sizeWithAttributes:attrs];
+    NSRect background = NSMakeRect(8, 6, size.width + 14, size.height + 8);
+    [[NSColor colorWithCalibratedRed:0.04 green:0.04 blue:0.14 alpha:0.85] setFill];
+    [[NSBezierPath bezierPathWithRoundedRect:background xRadius:4 yRadius:4] fill];
+    [hud drawAtPoint:NSMakePoint(15, 10) withAttributes:attrs];
+}
 
 - (void)drawLinks:(NSRect)bounds {
     [[NSColor colorWithCalibratedRed:0.0 green:0.0 blue:0.0 alpha:0.18] setFill];
@@ -536,6 +617,7 @@ static void commitWithAction(MouseAction action) {
     NSRect bounds   = self.bounds;
 
     if (gMode == MODE_LINKS) { [self drawLinks:bounds]; return; }
+    if (gMode == MODE_SCROLL) { [self drawScroll:bounds]; return; }
 
     double cs       = gCellSize;
     double fontSize = MAX(10.0, cs * FONT_RATIO);
@@ -704,6 +786,24 @@ static int hintPrefixSurvivors(int *only) {
     return n;
 }
 
+static void handleScrollKey(unichar cBase) {
+    switch (cBase) {
+        case 'j':
+            performSmoothScroll(SCROLL_DIRECTION_NONE, SCROLL_DIRECTION_NEGATIVE);
+            break;
+        case 'k':
+            performSmoothScroll(SCROLL_DIRECTION_NONE, SCROLL_DIRECTION_POSITIVE);
+            break;
+        case 'h':
+            performSmoothScroll(SCROLL_DIRECTION_NEGATIVE, SCROLL_DIRECTION_NONE);
+            break;
+        case 'l':
+            performSmoothScroll(SCROLL_DIRECTION_POSITIVE, SCROLL_DIRECTION_NONE);
+            break;
+        default: break;
+    }
+}
+
 static void handleLinksKey(unichar cBase, BOOL ctrlDown, BOOL shiftDown) {
     // Escape — back out of any typed prefix, else quit.
     if (cBase == 27) {
@@ -784,6 +884,15 @@ static void handleKey(NSEvent *event) {
     // switched to the grid to pick a drop target — fall through to grid keys).
     if (gMode == MODE_LINKS && !gDragging) {
         handleLinksKey(cBase, ctrlDown, shiftDown);
+        return;
+    }
+
+    if (gMode == MODE_SCROLL) {
+        if (cBase == 27) {
+            dismissOverlay();
+            return;
+        }
+        handleScrollKey(cBase);
         return;
     }
 
@@ -912,7 +1021,7 @@ static void setupOverlay(void) {
     overlayWindow.opaque             = NO;
     overlayWindow.hasShadow          = NO;
     overlayWindow.level              = NSScreenSaverWindowLevel;
-    overlayWindow.ignoresMouseEvents = NO;
+    overlayWindow.ignoresMouseEvents = (gMode == MODE_SCROLL);
     overlayWindow.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces
                                      | NSWindowCollectionBehaviorStationary
                                      | NSWindowCollectionBehaviorIgnoresCycle;
@@ -990,6 +1099,8 @@ int main(int argc, const char *argv[]) {
         for (int i = 1; i < argc; i++) {
             if (strcmp(argv[i], "--links") == 0 || strcmp(argv[i], "-l") == 0)
                 gMode = MODE_LINKS;
+            else if (strcmp(argv[i], "--scroll") == 0)
+                gMode = MODE_SCROLL;
         }
 
         // Capture the currently-frontmost app BEFORE we activate ourselves —
@@ -1021,3 +1132,4 @@ int main(int argc, const char *argv[]) {
     }
     return 0;
 }
+f
